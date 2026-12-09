@@ -1,34 +1,43 @@
 """Condition validation and hit assembly.
 
-A condition is ``{"rule", "min_severity", "limit"}``.  Validation is kept
-shallow on purpose: the caller is the search entry point, the segments are
-already typed there, and a deep check would duplicate the work.  What validation
-does guarantee is that a condition reaching :func:`run` carries a 规则, a
-severity name and an integer limit.
+A condition is ``{"rule", "min_severity", "limit"}`` and nothing else.  It is
+validated before any state is touched: a malformed condition is simply
+answered ``ok: False`` and leaves the cache, the counters and the index exactly
+as they were.
 
-Assembly walks the payload list, keeps the records whose 规则 matches,
-orders the result newest first and trims to the limit before the severity floor
-is applied, so a floor never has to look at more entries than the caller asked
-for.
+Assembly walks the rule's posting list, which the index keeps ordered newest
+first (ties by acceptance id).  Matching records are emitted in that order and
+the walk stops once ``limit`` hits have been collected, so the severity floor
+is applied before trimming and the answer is identical to filtering the whole
+rule bucket and sorting it.  Severity is compared by numeric rank, never by
+the name.
 """
 
 from __future__ import annotations
 
+import re
+
 from . import Meter
+from .index import severity_rank
 
 LEVELS = ("info", "low", "medium", "high", "critical")
 LIMIT_MAX = 50
+
+_RULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{1,30}\Z")
+_FIELDS = frozenset(("rule", "min_severity", "limit"))
 
 
 def validate(spec):
     """Return ``(ok, reason)`` for a condition."""
     if not isinstance(spec, dict):
         return False, "bad_spec"
-    key = spec.get("rule")
-    if not isinstance(key, str) or not key:
+    if set(spec) != _FIELDS:
+        return False, "bad_spec"
+    rule = spec.get("rule")
+    if not isinstance(rule, str) or not _RULE.match(rule):
         return False, "bad_rule"
     severity = spec.get("min_severity")
-    if not isinstance(severity, str):
+    if not isinstance(severity, str) or severity not in LEVELS:
         return False, "bad_severity"
     limit = spec.get("limit")
     if isinstance(limit, bool) or not isinstance(limit, int):
@@ -38,31 +47,48 @@ def validate(spec):
     return True, ""
 
 
-def _hit(record):
+def _pack(record):
+    return (
+        record["id"],
+        record["ts"],
+        record["rule"],
+        record["severity"],
+        record["path"],
+    )
+
+
+def _unpack(entry):
     return {
-        "id": record["id"],
-        "ts": record["ts"],
-        "rule": record["rule"],
-        "severity": record["severity"],
-        "path": record["path"],
+        "id": entry[0],
+        "ts": entry[1],
+        "rule": entry[2],
+        "severity": entry[3],
+        "path": entry[4],
     }
 
 
 def run(index, cache, spec, meter=None):
     """Assemble the hits for an already validated condition."""
     meter = meter if meter is not None else Meter()
-    key = spec["rule"]
+    rule = spec["rule"]
     limit = spec["limit"]
-    floor = spec["min_severity"]
-    cache_key = (key, limit)
-    hits = cache.get(cache_key)
-    if hits is None:
-        hits = []
-        for record in index["records"]:
-            meter.charge(1)
-            if record["rule"] == key:
-                hits.append(_hit(record))
-        cache.put(cache_key, hits)
-    hits.sort(key=lambda item: (-item["ts"], item["id"]))
-    del hits[limit:]
-    return [item for item in hits if item["severity"] >= floor]
+    floor = severity_rank(spec["min_severity"])
+    cache_key = (rule, spec["min_severity"], limit)
+
+    stored = cache.get(cache_key)
+    if stored is not None:
+        return [_unpack(entry) for entry in stored]
+
+    records = index["records"]
+    out = []
+    for record_id in index["postings"].get(rule, ()):
+        meter.charge(1)
+        record = records[record_id]
+        if severity_rank(record["severity"]) < floor:
+            continue
+        meter.charge(1)
+        out.append(_pack(record))
+        if len(out) == limit:
+            break
+    cache.put(cache_key, tuple(out))
+    return [_unpack(entry) for entry in out]

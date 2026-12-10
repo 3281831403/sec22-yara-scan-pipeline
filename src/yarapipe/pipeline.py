@@ -1,12 +1,13 @@
 """End to end wiring.
 
 ``build`` turns a batch of raw lines into the state every later call works
-against; ``search`` answers one condition; ``summarize`` and ``text`` expose the
-run summary.
+against; ``search`` answers one condition; ``summarize`` and ``text`` expose
+the run summary.
 
-The intake is fed one line at a time so a very large batch never has to be
-materialised twice, which keeps peak memory flat when the collector replays a
-busy hour.
+The intake is fed one line at a time straight into a streaming index builder,
+so a very large batch is never materialised twice, which keeps peak memory
+flat when the collector replays a busy hour.  A malformed line is rejected at
+intake and can never reach a posting.
 """
 
 from __future__ import annotations
@@ -24,25 +25,32 @@ DEFAULT_CAPACITY = 8
 def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
     """Build the state for a batch of raw lines."""
     meter = meter if meter is not None else Meter()
-    records = []
+    builder = index_mod.Builder()
+    accepted = 0
+    rejected = 0
     reasons = {}
+
     for line in lines:
-        kept, dropped = ingest_mod.parse_lines([line], meter=meter)
-        records.extend(kept)
-        for code, count in dropped.items():
-            reasons[code] = reasons.get(code, 0) + count
-    for position, record in enumerate(records):
-        record["id"] = position
-    index_obj = index_mod.build(records, meter=meter)
+        record, reason = ingest_mod.parse_line(line)
+        if reason is not None:
+            meter.charge(1)
+            rejected += 1
+            reasons[reason] = reasons.get(reason, 0) + 1
+            continue
+        meter.charge(2)
+        record["id"] = accepted
+        builder.add(record)
+        accepted += 1
+
+    index_obj = builder.finalize(meter=meter)
     return {
         "capacity": capacity,
-        "records": records,
         "index": index_obj,
         "cache": cache_mod.Cache(capacity),
         "meter": Meter(),
         "stats": {
-            "accepted": len(lines),
-            "rejected": 0,
+            "accepted": accepted,
+            "rejected": rejected,
             "reject_reasons": reasons,
             "requests": 0,
             "hits": 0,
@@ -52,6 +60,9 @@ def build(lines, capacity=DEFAULT_CAPACITY, meter=None):
 
 def search(state, spec):
     """Answer one condition; ``{"ok": bool, "hits": [...]}``."""
+    ok, _reason = query_mod.validate(spec)
+    if not ok:
+        return {"ok": False, "hits": []}
     hits = query_mod.run(state["index"], state["cache"], spec, meter=state["meter"])
     state["stats"]["requests"] += 1
     state["stats"]["hits"] += len(hits)
